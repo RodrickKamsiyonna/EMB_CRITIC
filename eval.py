@@ -89,6 +89,33 @@ def get_dataset(cfg, dataset_name):
         cache_dir=cache_root,
     )
 
+def _patch_gradient_solver(solver):
+    """Work around stable_worldmodel GradientSolver.init_action CPU/CUDA mismatch.
+
+    prepare_init_action returns a full-horizon CPU tensor when the model is not
+    Actionable, so remaining == 0 and GradientSolver.init_action skips
+    `.to(self.device)` before adding CUDA noise.
+    """
+    grad_solver_cls = getattr(swm.solver, "GradientSolver", None)
+    if grad_solver_cls is None or not isinstance(solver, grad_solver_cls):
+        return solver
+
+    orig_init_action = solver.init_action
+
+    def _init_action_on_device(
+        n_envs: int, actions: torch.Tensor | None = None
+    ) -> None:
+        if actions is not None:
+            target_device = (
+                solver.device if actions.shape[1] >= solver.horizon else "cpu"
+            )
+            actions = actions.to(device=target_device, dtype=solver.dtype)
+        return orig_init_action(n_envs, actions)
+
+    solver.init_action = _init_action_on_device
+    return solver
+
+
 @hydra.main(version_base=None, config_path="./config/eval", config_name="pusht")
 def run(cfg: DictConfig):
     """Run evaluation of dinowm vs random policy."""
@@ -135,6 +162,7 @@ def run(cfg: DictConfig):
         model.interpolate_pos_encoding = True
         config = swm.PlanConfig(**cfg.plan_config)
         solver = hydra.utils.instantiate(cfg.solver, model=model)
+        solver = _patch_gradient_solver(solver)
         policy = swm.policy.WorldModelPolicy(
             solver=solver, config=config, process=process, transform=transform
         )
