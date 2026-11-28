@@ -39,11 +39,55 @@ def get_episodes_length(dataset, episodes):
 
 
 def get_dataset(cfg, dataset_name):
-    dataset_path = Path(cfg.cache_dir or swm.data.utils.get_cache_dir())
+    keys_to_cache = OmegaConf.to_container(cfg.dataset.keys_to_cache, resolve=True)
+    raw_cache_dir = (
+        cfg.get("cache_dir", None)
+        or os.environ.get("LOCAL_DATASET_DIR")
+        or swm.data.utils.get_cache_dir()
+    )
+    cache_root = Path(raw_cache_dir)
+
+    candidates = []
+    ds_path = Path(dataset_name)
+    if ds_path.is_absolute():
+        candidates.extend(
+            [
+                ds_path,
+                Path(f"{dataset_name}.h5"),
+                Path(f"{dataset_name}.hdf5"),
+                Path(f"{dataset_name}.lance"),
+            ]
+        )
+    else:
+        for base in (cache_root, cache_root / "datasets"):
+            candidates.extend(
+                [
+                    base / dataset_name,
+                    base / f"{dataset_name}.h5",
+                    base / f"{dataset_name}.hdf5",
+                    base / f"{dataset_name}.lance",
+                ]
+            )
+
+    for candidate in candidates:
+        if candidate.is_file() or (
+            candidate.is_dir()
+            and (
+                candidate.suffix == ".lance"
+                or any(candidate.glob("*.h5"))
+                or any(candidate.glob("*.hdf5"))
+                or any(candidate.glob("*.lance"))
+            )
+        ):
+            return swm.data.load_dataset(
+                str(candidate),
+                keys_to_cache=keys_to_cache,
+            )
+
     return swm.data.HDF5Dataset(
         dataset_name,
-        keys_to_cache=cfg.dataset.keys_to_cache,
-        cache_dir=dataset_path,
+        keys_to_cache=keys_to_cache,
+        cache_dir=cache_root,
     )
 
 
