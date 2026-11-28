@@ -89,8 +89,108 @@ def get_dataset(cfg, dataset_name):
         cache_dir=cache_root,
     )
 
+class _GradientLossLoggerCallback:
+    """Logs start and end planning loss per environment for GradientSolver."""
+
+    output_key = "gd_loss_summary"
+
+    def __init__(self, n_steps: int):
+        self.n_steps = n_steps
+        self.replan_call = 0
+        self.history = []
+        self._rows = []
+        self._batch_start_min = None
+        self._batch_end_min = None
+        self._batch_start_mean = None
+        self._batch_end_mean = None
+
+    def reset(self) -> None:
+        self.replan_call += 1
+        self._rows = []
+        self._batch_start_min = None
+        self._batch_end_min = None
+        self._batch_start_mean = None
+        self._batch_end_mean = None
+        print(
+            f"\n[GD Plan #{self.replan_call}] per-env loss (best / mean across samples, n_steps={self.n_steps}):",
+            flush=True,
+        )
+
+    def _flush_batch(self) -> None:
+        if self._batch_start_min is None or self._batch_end_min is None:
+            return
+        for s_min, e_min, s_mean, e_mean in zip(
+            self._batch_start_min,
+            self._batch_end_min,
+            self._batch_start_mean,
+            self._batch_end_mean,
+        ):
+            env_idx = len(self._rows)
+            drop = s_min - e_min
+            self._rows.append(
+                {
+                    "env": env_idx,
+                    "start_best": s_min,
+                    "end_best": e_min,
+                    "drop_best": drop,
+                    "start_mean": s_mean,
+                    "end_mean": e_mean,
+                }
+            )
+            print(
+                f"  env {env_idx:02d}: start={s_min:.4f} -> end={e_min:.4f} "
+                f"(drop={drop:+.4f}) | mean: {s_mean:.4f} -> {e_mean:.4f}",
+                flush=True,
+            )
+        self._batch_start_min = None
+        self._batch_end_min = None
+        self._batch_start_mean = None
+        self._batch_end_mean = None
+
+    def start_batch(self) -> None:
+        self._flush_batch()
+
+    def __call__(self, step: int, params, cost, costs) -> None:
+        c = costs.detach()
+        cur_min = c.min(dim=1).values.cpu().tolist()
+        cur_mean = c.mean(dim=1).cpu().tolist()
+        if self._batch_start_min is None:
+            self._batch_start_min = cur_min
+            self._batch_start_mean = cur_mean
+        self._batch_end_min = cur_min
+        self._batch_end_mean = cur_mean
+
+    def end_solve(self) -> None:
+        self._flush_batch()
+        if self._rows:
+            n = len(self._rows)
+            avg_s_min = sum(r["start_best"] for r in self._rows) / n
+            avg_e_min = sum(r["end_best"] for r in self._rows) / n
+            avg_s_mean = sum(r["start_mean"] for r in self._rows) / n
+            avg_e_mean = sum(r["end_mean"] for r in self._rows) / n
+            print(
+                f"[GD Plan #{self.replan_call}] AVG ({n} envs): "
+                f"start={avg_s_min:.4f} -> end={avg_e_min:.4f} "
+                f"(drop={avg_s_min - avg_e_min:+.4f}) | "
+                f"mean: {avg_s_mean:.4f} -> {avg_e_mean:.4f}",
+                flush=True,
+            )
+            self.history.append(
+                {
+                    "replan": self.replan_call,
+                    "n_envs": n,
+                    "avg_start_best": avg_s_min,
+                    "avg_end_best": avg_e_min,
+                    "avg_start_mean": avg_s_mean,
+                    "avg_end_mean": avg_e_mean,
+                    "per_env": list(self._rows),
+                }
+            )
+
+
 def _patch_gradient_solver(solver):
-    """Work around stable_worldmodel GradientSolver.init_action CPU/CUDA mismatch.
+    """Work around stable_worldmodel GradientSolver.init_action CPU/CUDA mismatch
+    and attach per-env start/end planning loss logging.
 
     prepare_init_action returns a full-horizon CPU tensor when the model is not
     Actionable, so remaining == 0 and GradientSolver.init_action skips
@@ -113,6 +213,12 @@ def _patch_gradient_solver(solver):
         return orig_init_action(n_envs, actions)
 
     solver.init_action = _init_action_on_device
+
+    if hasattr(solver, "callbacks") and not any(
+        isinstance(cb, _GradientLossLoggerCallback) for cb in solver.callbacks
+    ):
+        solver.callbacks.append(_GradientLossLoggerCallback(n_steps=solver.n_steps))
+
     return solver
 
 
@@ -223,7 +329,7 @@ def run(cfg: DictConfig):
     )
     end_time = time.time()
     
-    print(metrics)
+    print(metrics, flush=True)
 
     results_path = results_path / cfg.output.filename
     results_path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,6 +344,17 @@ def run(cfg: DictConfig):
         f.write("==== RESULTS ====\n")
         f.write(f"metrics: {metrics}\n")
         f.write(f"evaluation_time: {end_time - start_time} seconds\n")
+        if hasattr(policy, "solver") and hasattr(policy.solver, "callbacks"):
+            for cb in policy.solver.callbacks:
+                if isinstance(cb, _GradientLossLoggerCallback) and cb.history:
+                    for entry in cb.history:
+                        f.write(
+                            f"gd_plan_{entry['replan']}: "
+                            f"avg_start_best={entry['avg_start_best']:.4f}, "
+                            f"avg_end_best={entry['avg_end_best']:.4f}, "
+                            f"avg_start_mean={entry['avg_start_mean']:.4f}, "
+                            f"avg_end_mean={entry['avg_end_mean']:.4f}\n"
+                        )
 
 
 if __name__ == "__main__":
