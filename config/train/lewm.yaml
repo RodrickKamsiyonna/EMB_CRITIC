@@ -47,5 +47,7 @@ loss:
       knots: 17
       num_proj: 1024
   frame_sigreg:
-    enabled: false
+    enabled: true
     weight: 0.09
+  emb_pred:
+    weight: 1.0

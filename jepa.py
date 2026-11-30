@@ -23,6 +23,7 @@ class JEPA(nn.Module):
         pred_proj=None,
         belief_encoder=None,
         belief_proj=None,
+        emb_predictor=None,
     ):
         super().__init__()
 
@@ -33,6 +34,7 @@ class JEPA(nn.Module):
         self.pred_proj = pred_proj or nn.Identity()
         self.belief_encoder = belief_encoder
         self.belief_proj = belief_proj or nn.Identity()
+        self.emb_predictor = emb_predictor
 
     def encode_frames(self, pixels):
         """Encode observation frames into single-frame embeddings z_t."""
@@ -80,6 +82,16 @@ class JEPA(nn.Module):
         preds = rearrange(preds, "(b t) d -> b t d", b=emb.size(0))
         return preds
 
+    def predict_emb(self, belief):
+        """Predict frame encoder embedding z_t from a belief state b_t.
+        belief: (B, T, D)
+        """
+        if self.emb_predictor is None:
+            return belief
+        b = belief.size(0)
+        preds = self.emb_predictor(rearrange(belief, "b t d -> (b t) d"))
+        return rearrange(preds, "(b t) d -> b t d", b=b)
+
     ####################
     ## Inference only ##
     ####################
@@ -116,8 +128,9 @@ class JEPA(nn.Module):
                 init_pixels = init_pixels[:, -max_ctx:]
 
             _init = self.encode({"pixels": init_pixels})
+            frame_emb = _init["frame_emb"].unsqueeze(1).expand(B, S, -1, -1)
             belief = _init["belief"].unsqueeze(1).expand(B, S, -1, -1)
-            info["frame_emb"] = _init["frame_emb"].unsqueeze(1).expand(B, S, -1, -1)
+            info["frame_emb"] = frame_emb
             info["belief"] = info["emb"] = belief
 
             # Roll out autoregressively from current belief using candidate actions a_{H-1..T-1}
@@ -128,15 +141,26 @@ class JEPA(nn.Module):
             )
             plan_act_emb = self.action_encoder(plan_actions)  # (BS, T - H + 1, A_emb)
 
-            preds = [belief_flat]
+            pred_beliefs = []
             for t in range(plan_act_emb.size(1)):
                 curr_belief = self.predict(curr_belief, plan_act_emb[:, t : t + 1])
-                preds.append(curr_belief)
+                pred_beliefs.append(curr_belief)
 
-            pred_rollout = rearrange(
-                torch.cat(preds, dim=1), "(b s) ... -> b s ...", b=B, s=S
+            rolled_beliefs = torch.cat(pred_beliefs, dim=1)  # (BS, T - H + 1, D)
+            full_belief_rollout = torch.cat([belief_flat, rolled_beliefs], dim=1)
+            info["predicted_belief"] = rearrange(
+                full_belief_rollout, "(b s) ... -> b s ...", b=B, s=S
             )
-            info["predicted_belief"] = info["predicted_emb"] = pred_rollout
+
+            if self.emb_predictor is not None:
+                frame_flat = rearrange(frame_emb, "b s ... -> (b s) ...")
+                pred_frame_embs = self.predict_emb(rolled_beliefs)
+                full_emb_rollout = torch.cat([frame_flat, pred_frame_embs], dim=1)
+                info["predicted_emb"] = rearrange(
+                    full_emb_rollout, "(b s) ... -> b s ...", b=B, s=S
+                )
+            else:
+                info["predicted_emb"] = info["predicted_belief"]
             return info
 
         # Legacy frame-level sliding-window rollout (when belief_encoder is None)
@@ -207,17 +231,23 @@ class JEPA(nn.Module):
             if torch.is_tensor(info_dict[k]):
                 info_dict[k] = info_dict[k].to(device)
 
-        # Encode single goal frame through frame encoder and belief encoder (seq len 1)
+        # Encode single goal frame
         goal_pixels = info_dict["goal"][:, 0]
         if goal_pixels.ndim == 5:  # (B, T_goal, C, H, W)
             goal_pixels = goal_pixels[:, -1:]
         elif goal_pixels.ndim == 4:  # (B, C, H, W)
             goal_pixels = goal_pixels.unsqueeze(1)
 
-        goal = self.encode({"pixels": goal_pixels})
+        if self.belief_encoder is not None and self.emb_predictor is not None:
+            # Goal is encoded using ONLY the frame encoder (no belief encoder);
+            # emb_predictor maps rolled-out predicted beliefs into frame-embedding space.
+            goal_frame_emb = self.encode_frames(goal_pixels)  # (B, 1, D)
+            info_dict["goal_emb"] = goal_frame_emb.unsqueeze(1)  # (B, 1, 1, D)
+        else:
+            goal = self.encode({"pixels": goal_pixels})
+            info_dict["goal_emb"] = goal["emb"].unsqueeze(1)
+            info_dict["goal_belief"] = goal["belief"].unsqueeze(1)
 
-        info_dict["goal_emb"] = goal["emb"].unsqueeze(1)
-        info_dict["goal_belief"] = goal["belief"].unsqueeze(1)
         info_dict = self.rollout(info_dict, action_candidates)
 
         cost = self.criterion(info_dict)

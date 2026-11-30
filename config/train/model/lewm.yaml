@@ -54,3 +54,9 @@ pred_proj:
   norm_fn:
     _target_: torch.nn.BatchNorm1d
     _partial_: true
+
+emb_predictor:
+  _target_: module.MLP
+  input_dim: ${embed_dim}
+  output_dim: ${embed_dim}
+  hidden_dim: 768

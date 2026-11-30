@@ -149,6 +149,13 @@ def lejepa_forward(self, batch, stage, cfg):
     frame_emb = output["frame_emb"]  # (B, T, D)
     act_emb = output["act_emb"]
 
+    frame_sigreg_cfg = cfg.loss.get("frame_sigreg", None)
+    use_frame_sigreg = (
+        frame_sigreg_cfg is not None
+        and frame_sigreg_cfg.get("enabled", False)
+        and frame_sigreg_cfg.get("weight", 0.0) > 0
+    )
+
     if self.model.belief_encoder is not None:
         # Multi-step belief rollout: from every b_t, autoregressively unroll the
         # predictor to predict all future beliefs b_{t+k} ahead of it (up to
@@ -161,6 +168,7 @@ def lejepa_forward(self, batch, stage, cfg):
         assert num_rollout_steps >= 1, f"Need at least 2 timesteps, got T={T}"
 
         sq_errors = []
+        emb_sq_errors = []
         pred = belief[:, :-1]  # starting beliefs b_0 .. b_{T-2}
         for k in range(1, num_rollout_steps + 1):
             state_in = pred if k == 1 else pred[:, :-1]
@@ -169,7 +177,16 @@ def lejepa_forward(self, batch, stage, cfg):
             tgt = belief[:, k:]
             sq_errors.append((pred - tgt).pow(2))
 
+            if self.model.emb_predictor is not None:
+                pred_frame = self.model.predict_emb(pred)
+                tgt_frame = (
+                    frame_emb[:, k:] if use_frame_sigreg else frame_emb[:, k:].detach()
+                )
+                emb_sq_errors.append((pred_frame - tgt_frame).pow(2))
+
         output["pred_loss"] = torch.cat(sq_errors, dim=1).mean()
+        if emb_sq_errors:
+            output["emb_pred_loss"] = torch.cat(emb_sq_errors, dim=1).mean()
     else:
         ctx_belief = belief[:, :ctx_len]
         ctx_act = act_emb[:, :ctx_len]
@@ -181,13 +198,15 @@ def lejepa_forward(self, batch, stage, cfg):
     output["sigreg_loss"] = self.sigreg(belief.transpose(0, 1))
     output["loss"] = output["pred_loss"] + lambd * output["sigreg_loss"]
 
-    # Optional frame-level SIGReg (disabled by default)
-    frame_sigreg_cfg = cfg.loss.get("frame_sigreg", None)
-    if (
-        frame_sigreg_cfg is not None
-        and frame_sigreg_cfg.get("enabled", False)
-        and frame_sigreg_cfg.get("weight", 0.0) > 0
-    ):
+    if "emb_pred_loss" in output:
+        emb_pred_cfg = cfg.loss.get("emb_pred", None)
+        emb_pred_weight = (
+            float(emb_pred_cfg.get("weight", 1.0)) if emb_pred_cfg is not None else 1.0
+        )
+        output["loss"] = output["loss"] + emb_pred_weight * output["emb_pred_loss"]
+
+    # Frame-level SIGReg (prevents frame_emb collapse and keeps planning space isotropic)
+    if use_frame_sigreg:
         output["frame_sigreg_loss"] = self.sigreg(frame_emb.transpose(0, 1))
         output["loss"] = (
             output["loss"]
