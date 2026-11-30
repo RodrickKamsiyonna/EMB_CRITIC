@@ -149,13 +149,6 @@ def lejepa_forward(self, batch, stage, cfg):
     frame_emb = output["frame_emb"]  # (B, T, D)
     act_emb = output["act_emb"]
 
-    frame_sigreg_cfg = cfg.loss.get("frame_sigreg", None)
-    use_frame_sigreg = (
-        frame_sigreg_cfg is not None
-        and frame_sigreg_cfg.get("enabled", False)
-        and frame_sigreg_cfg.get("weight", 0.0) > 0
-    )
-
     if self.model.belief_encoder is not None:
         # Multi-step belief rollout: from every b_t, autoregressively unroll the
         # predictor to predict all future beliefs b_{t+k} ahead of it (up to
@@ -174,14 +167,14 @@ def lejepa_forward(self, batch, stage, cfg):
             state_in = pred if k == 1 else pred[:, :-1]
             act_in = act_emb[:, k - 1 : T - 1]
             pred = self.model.predict(state_in, act_in)
-            tgt = belief[:, k:]
+            # Detach target belief so pred_loss cannot collapse belief states
+            tgt = belief[:, k:].detach()
             sq_errors.append((pred - tgt).pow(2))
 
             if self.model.emb_predictor is not None:
                 pred_frame = self.model.predict_emb(pred)
-                tgt_frame = (
-                    frame_emb[:, k:] if use_frame_sigreg else frame_emb[:, k:].detach()
-                )
+                # Do NOT detach frame_emb; SIGReg on frame_emb prevents collapse
+                tgt_frame = frame_emb[:, k:]
                 emb_sq_errors.append((pred_frame - tgt_frame).pow(2))
 
         output["pred_loss"] = torch.cat(sq_errors, dim=1).mean()
@@ -194,8 +187,8 @@ def lejepa_forward(self, batch, stage, cfg):
         pred_belief = self.model.predict(ctx_belief, ctx_act)
         output["pred_loss"] = (pred_belief - tgt_belief).pow(2).mean()
 
-    # Per-timestep belief SIGReg (independent across batch at each temporal position)
-    output["sigreg_loss"] = self.sigreg(belief.transpose(0, 1))
+    # Per-timestep SIGReg applied to frame encoder embeddings
+    output["sigreg_loss"] = self.sigreg(frame_emb.transpose(0, 1))
     output["loss"] = output["pred_loss"] + lambd * output["sigreg_loss"]
 
     if "emb_pred_loss" in output:
@@ -205,12 +198,17 @@ def lejepa_forward(self, batch, stage, cfg):
         )
         output["loss"] = output["loss"] + emb_pred_weight * output["emb_pred_loss"]
 
-    # Frame-level SIGReg (prevents frame_emb collapse and keeps planning space isotropic)
-    if use_frame_sigreg:
-        output["frame_sigreg_loss"] = self.sigreg(frame_emb.transpose(0, 1))
+    # Optional belief-level SIGReg (disabled by default)
+    belief_sigreg_cfg = cfg.loss.get("belief_sigreg", None)
+    if (
+        belief_sigreg_cfg is not None
+        and belief_sigreg_cfg.get("enabled", False)
+        and belief_sigreg_cfg.get("weight", 0.0) > 0
+    ):
+        output["belief_sigreg_loss"] = self.sigreg(belief.transpose(0, 1))
         output["loss"] = (
             output["loss"]
-            + frame_sigreg_cfg.get("weight", 0.0) * output["frame_sigreg_loss"]
+            + belief_sigreg_cfg.get("weight", 0.0) * output["belief_sigreg_loss"]
         )
 
     losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}

@@ -70,7 +70,7 @@ def build_model(embed_dim: int = 32, num_frames: int = 4, action_dim: int = 10, 
     )
 
 
-def run_training_step(model, sigreg, batch, use_frame_sigreg: bool = True, emb_pred_weight: float = 1.0):
+def run_training_step(model, sigreg, batch, emb_pred_weight: float = 1.0):
     """Mirrors lejepa_forward in train.py without requiring Lightning/Hydra."""
     output = model.encode(batch)
     belief = output["belief"]
@@ -85,24 +85,21 @@ def run_training_step(model, sigreg, batch, use_frame_sigreg: bool = True, emb_p
         state_in = pred if k == 1 else pred[:, :-1]
         act_in = act_emb[:, k - 1 : T - 1]
         pred = model.predict(state_in, act_in)
-        tgt = belief[:, k:]
+        tgt = belief[:, k:].detach()
         sq_errors.append((pred - tgt).pow(2))
 
         if model.emb_predictor is not None:
             pred_frame = model.predict_emb(pred)
-            tgt_frame = frame_emb[:, k:] if use_frame_sigreg else frame_emb[:, k:].detach()
+            tgt_frame = frame_emb[:, k:]
             emb_sq_errors.append((pred_frame - tgt_frame).pow(2))
 
     output["pred_loss"] = torch.cat(sq_errors, dim=1).mean()
     if emb_sq_errors:
         output["emb_pred_loss"] = torch.cat(emb_sq_errors, dim=1).mean()
-    output["sigreg_loss"] = sigreg(belief.transpose(0, 1))
+    output["sigreg_loss"] = sigreg(frame_emb.transpose(0, 1))
     output["loss"] = output["pred_loss"] + 0.09 * output["sigreg_loss"]
     if "emb_pred_loss" in output:
         output["loss"] = output["loss"] + emb_pred_weight * output["emb_pred_loss"]
-    if use_frame_sigreg:
-        output["frame_sigreg_loss"] = sigreg(frame_emb.transpose(0, 1))
-        output["loss"] = output["loss"] + 0.09 * output["frame_sigreg_loss"]
     return output
 
 
@@ -112,8 +109,9 @@ def test_configs():
 
     assert "emb_predictor" in model_cfg, "emb_predictor missing from model/lewm.yaml"
     assert model_cfg["emb_predictor"]["_target_"] == "module.MLP"
-    assert lewm_cfg["loss"]["frame_sigreg"]["enabled"] is True
+    assert lewm_cfg["loss"]["sigreg"]["weight"] == 0.09
     assert lewm_cfg["loss"]["emb_pred"]["weight"] == 1.0
+    assert lewm_cfg["loss"]["belief_sigreg"]["enabled"] is False
 
 
 def test_training_forward_and_gradients():
@@ -129,8 +127,8 @@ def test_training_forward_and_gradients():
     # Step 0 updates AdaLN-zero weights from 0; step 1 checks gradients through action_encoder too
     for step in range(2):
         opt.zero_grad()
-        out = run_training_step(model, sigreg, batch, use_frame_sigreg=True)
-        assert "pred_loss" in out and "emb_pred_loss" in out and "frame_sigreg_loss" in out
+        out = run_training_step(model, sigreg, batch)
+        assert "pred_loss" in out and "emb_pred_loss" in out and "sigreg_loss" in out
         assert torch.isfinite(out["loss"])
         out["loss"].backward()
         if step == 0:
@@ -150,7 +148,7 @@ def test_training_forward_and_gradients():
         assert has_grad, f"Expected non-zero gradient in submodule {name}"
 
 
-def test_emb_pred_detaches_target_when_frame_sigreg_disabled():
+def test_detach_and_sigreg_semantics():
     torch.manual_seed(1)
     model = build_model(embed_dim=32, num_frames=4, action_dim=10, with_emb_pred=True)
     sigreg = SIGReg(knots=17, num_proj=64)
@@ -159,16 +157,40 @@ def test_emb_pred_detaches_target_when_frame_sigreg_disabled():
         "pixels": torch.randn(4, 4, 3, 16, 16),
         "action": torch.randn(4, 4, 10),
     }
-    # Isolate emb_pred_loss only with frame_sigreg disabled
+
+    # 1) Belief MSE detaches target belief[:, k:]
+    out = model.encode(batch)
+    belief = out["belief"]
+    belief.retain_grad()
+    pred = model.predict(belief[:, :-1].detach(), out["act_emb"][:, :-1].detach())
+    pred_loss = (pred - belief[:, 1:].detach()).pow(2).mean()
+    pred_loss.backward()
+    assert belief.grad is None, "Target belief[:, k:] must be detached in pred_loss"
+
+    # 2) Frame embedding MSE does NOT detach frame_emb[:, k:]
+    model.zero_grad()
     out = model.encode(batch)
     frame_emb = out["frame_emb"]
     frame_emb.retain_grad()
     pred = model.predict(out["belief"][:, :-1].detach(), out["act_emb"][:, :-1].detach())
-    pred_frame = model.predict_emb(pred)
-    loss = (pred_frame - frame_emb[:, 1:].detach()).pow(2).mean()
-    loss.backward()
-    assert frame_emb.grad is None, "Target frame_emb should not receive grads when detached"
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.emb_predictor.parameters())
+    pred_frame = model.predict_emb(pred).detach()
+    emb_pred_loss = (pred_frame - frame_emb[:, 1:]).pow(2).mean()
+    emb_pred_loss.backward()
+    assert frame_emb.grad is not None
+    assert frame_emb.grad[:, 1:].abs().sum() > 0, "Target frame_emb[:, k:] must NOT be detached"
+    assert frame_emb.grad[:, 0].abs().sum() == 0
+
+    # 3) SIGReg is applied to frame_emb (not belief)
+    model.zero_grad()
+    out = model.encode(batch)
+    frame_emb = out["frame_emb"]
+    belief = out["belief"]
+    frame_emb.retain_grad()
+    belief.retain_grad()
+    sigreg_loss = sigreg(frame_emb.transpose(0, 1))
+    sigreg_loss.backward()
+    assert frame_emb.grad is not None and frame_emb.grad.abs().sum() > 0
+    assert belief.grad is None, "SIGReg must apply to frame_emb, not belief"
 
 
 def test_planning_uses_only_frame_encoder_for_goal_and_emb_predictor_for_cost():
@@ -181,7 +203,6 @@ def test_planning_uses_only_frame_encoder_for_goal_and_emb_predictor_for_cost():
         model,
         sigreg,
         {"pixels": torch.randn(4, 4, 3, 16, 16), "action": torch.randn(4, 4, 10)},
-        use_frame_sigreg=True,
     )
     out["loss"].backward()
     opt.step()
@@ -255,7 +276,7 @@ def test_backward_compat_without_emb_predictor():
 if __name__ == "__main__":
     test_configs()
     test_training_forward_and_gradients()
-    test_emb_pred_detaches_target_when_frame_sigreg_disabled()
+    test_detach_and_sigreg_semantics()
     test_planning_uses_only_frame_encoder_for_goal_and_emb_predictor_for_cost()
     test_backward_compat_without_emb_predictor()
     print("ALL BELIEF-LEWM TESTS PASSED!")

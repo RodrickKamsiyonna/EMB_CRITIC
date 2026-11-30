@@ -46,8 +46,11 @@ loss:
     kwargs:
       knots: 17
       num_proj: 1024
-  frame_sigreg:
-    enabled: true
-    weight: 0.09
   emb_pred:
     weight: 1.0
+  belief_sigreg:
+    enabled: false
+    weight: 0.09
+  frame_sigreg: # kept for CLI override compatibility; loss.sigreg already applies to frame_emb
+    enabled: false
+    weight: 0.09
