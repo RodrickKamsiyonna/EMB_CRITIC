@@ -217,7 +217,7 @@ class JEPA(nn.Module):
             pred_emb[..., -1:, :],
             goal_emb[..., -1:, :].detach(),
             reduction="none",
-        ).sum(dim=tuple(range(2, pred_emb.ndim)))  # (B, S)
+        ).mean(dim=tuple(range(2, pred_emb.ndim)))  # (B, S)
 
         return cost
 

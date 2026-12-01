@@ -246,7 +246,7 @@ def test_planning_uses_only_frame_encoder_for_goal_and_emb_predictor_for_cost():
         assert torch.allclose(info_dict["predicted_emb"][:, :, -1:, :], expected_term_emb, atol=1e-6)
 
         # Cost must match MSE between terminal predicted_emb and goal_emb
-        expected_cost = (expected_term_emb - expected_goal).pow(2).sum(dim=(2, 3))
+        expected_cost = (expected_term_emb - expected_goal).pow(2).mean(dim=(2, 3))
         assert cost.shape == (B, S)
         assert torch.allclose(cost, expected_cost, atol=1e-5)
 
