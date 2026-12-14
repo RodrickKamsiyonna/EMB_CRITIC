@@ -5,17 +5,14 @@ defaults:
   - model: lewm
 
 output_model_name: lewm
-subdir: ${output_model_name}   # deterministic run dir for automatic resume
-
-training:
-  auto_resume: true            # automatically resume from run_dir/last.ckpt if present
-  save_every_n_steps: 500      # save only the latest checkpoint every 500 steps (not per epoch)
+subdir: ${hydra:job.id}
 
 num_workers: 6
 train_split: 0.9
 seed: 3072
 img_size: 224
 embed_dim: 192
+latent_action_dim: 32
 history_size: 3
 
 trainer:
@@ -24,6 +21,7 @@ trainer:
   accelerator: gpu
   precision: bf16
   gradient_clip_val: 1.0
+  log_every_n_steps: 10
 
 loader:
   batch_size: 128
@@ -37,8 +35,15 @@ optimizer:
   lr: 5e-5
   weight_decay: 1e-3
 
+probe:
+  hidden_dim: 256
+  discrete: false
+  optimizer:
+    type: AdamW
+    lr: 1e-3
+    weight_decay: 1e-4
+
 num_preds: 1
-rollout_steps: null # null = unroll each belief to predict all future beliefs ahead of it
 
 loss:
   sigreg:
@@ -46,11 +51,15 @@ loss:
     kwargs:
       knots: 17
       num_proj: 1024
-  emb_pred:
-    weight: 1.0
-  belief_sigreg:
-    enabled: false
-    weight: 0.09
-  frame_sigreg: # kept for CLI override compatibility; loss.sigreg already applies to frame_emb
-    enabled: false
-    weight: 0.09
+
+hsic:
+  mode: dcor # 'dcor' (default) or 'multiscale_rbf'
+  weight: 0.1 # target_lambda_hsic
+  warmup_epochs: 5
+  sigmas: [0.25, 0.5, 1.0, 2.0]
+  dist_eps: 1e-8
+  eps: 1e-6
+
+synthetic_fallback: true
+synthetic_num_samples: 256
+synthetic_action_dim: null

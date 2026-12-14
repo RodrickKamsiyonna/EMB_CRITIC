@@ -31,6 +31,55 @@ def get_column_normalizer(dataset, source: str, target: str):
     std = data.std(0, keepdim=True).clone()
     return dt.transforms.WrapTorchTransform(ZScoreNormalizer(mean, std), source=source, target=target)
 
+class SyntheticWorldModelDataset(torch.utils.data.Dataset):
+    """Deterministic synthetic trajectory dataset for dry runs when real data is unavailable."""
+
+    def __init__(
+        self,
+        num_samples: int = 256,
+        num_steps: int = 4,
+        img_size: int = 224,
+        action_dim: int = 10,
+        discrete: bool = False,
+        seed: int = 0,
+    ):
+        super().__init__()
+        self.num_samples = num_samples
+        self.num_steps = num_steps
+        self.img_size = img_size
+        self.action_dim = action_dim
+        self.discrete = discrete
+        self.seed = seed
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator().manual_seed(self.seed + idx)
+        if self.discrete:
+            actions = torch.randint(
+                0, self.action_dim, (self.num_steps,), generator=gen
+            )
+        else:
+            actions = torch.randn(self.num_steps, self.action_dim, generator=gen)
+
+        # Generate smooth transitions where pixels[t+1] depends on pixels[t] and action[t]
+        pixels = torch.zeros(
+            self.num_steps, 3, self.img_size, self.img_size, dtype=torch.float32
+        )
+        base = torch.randn(3, self.img_size, self.img_size, generator=gen) * 0.5
+        pixels[0] = base
+        for t in range(self.num_steps - 1):
+            if self.discrete:
+                delta = (actions[t].float() / max(self.action_dim, 1)) - 0.5
+            else:
+                delta = actions[t].mean() * 0.1
+            noise = torch.randn(3, self.img_size, self.img_size, generator=gen) * 0.05
+            pixels[t + 1] = pixels[t] + delta + noise
+
+        return {"pixels": pixels, "action": actions}
+
+
 class SaveCkptCallback(Callback):
     """Callback to save model checkpoint after each epoch using save_pretrained."""
 

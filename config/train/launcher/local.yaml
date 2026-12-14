@@ -11,5 +11,6 @@ wandb:
     project: emb_critic
     name: ${output_model_name}
     id: ${subdir}
+    mode: null
     resume: allow
     log_model: False

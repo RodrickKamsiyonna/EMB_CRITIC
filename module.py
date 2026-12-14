@@ -142,6 +142,7 @@ class Transformer(nn.Module):
         mlp_dim,
         dropout=0.0,
         block_class=Block,
+        cond_dim=None,
     ):
         super().__init__()
         self.norm = nn.LayerNorm(hidden_dim)
@@ -153,9 +154,10 @@ class Transformer(nn.Module):
             else nn.Identity()
         )
 
+        cond_dim = cond_dim if cond_dim is not None else input_dim
         self.cond_proj = (
-            nn.Linear(input_dim, hidden_dim)
-            if input_dim != hidden_dim
+            nn.Linear(cond_dim, hidden_dim)
+            if cond_dim != hidden_dim
             else nn.Identity()
         )
 
@@ -241,6 +243,116 @@ class MLP(nn.Module):
         return self.net(x)
 
 
+class LatentActionEncoder(nn.Module):
+    """Antisymmetric Inverse Dynamics Model (IDM) mapping (z_t, z_{t+1}) -> a_t.
+
+    Enforces exact antisymmetry by construction:
+        phi(z_t, z_{t+1}) = g([z_t, z_{t+1}]) - g([z_{t+1}, z_t])
+    so phi(z_t, z_t) == 0 and phi(z_{t+1}, z_t) == -phi(z_t, z_{t+1}).
+    """
+
+    def __init__(
+        self,
+        embed_dim: int,
+        latent_action_dim: int = 32,
+        hidden_dim: int = 256,
+        num_layers: int = 2,
+    ):
+        super().__init__()
+        if num_layers < 2:
+            raise ValueError(f"num_layers must be >= 2, got {num_layers}")
+        self.embed_dim = embed_dim
+        self.latent_action_dim = latent_action_dim
+
+        layers = [
+            nn.Linear(2 * embed_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        ]
+        for _ in range(num_layers - 2):
+            layers.extend(
+                [
+                    nn.Linear(hidden_dim, hidden_dim),
+                    nn.LayerNorm(hidden_dim),
+                    nn.GELU(),
+                ]
+            )
+        layers.append(nn.Linear(hidden_dim, latent_action_dim))
+        self.g = nn.Sequential(*layers)
+
+    def forward_pair(self, z_t: torch.Tensor, z_t1: torch.Tensor) -> torch.Tensor:
+        """Compute antisymmetric latent action for a pair (z_t, z_{t+1})."""
+        fwd = self.g(torch.cat([z_t, z_t1], dim=-1))
+        rev = self.g(torch.cat([z_t1, z_t], dim=-1))
+        return fwd - rev
+
+    def forward(
+        self, z: torch.Tensor, z_next: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Map either a sequence z of shape (B, T, d_z) -> (B, T-1, d_a)
+        or an explicit pair (z_t, z_{t+1}) -> a_t.
+        """
+        if z_next is not None:
+            return self.forward_pair(z, z_next)
+        if z.ndim != 3 or z.size(1) < 2:
+            raise ValueError(
+                f"Expected sequence tensor of shape (B, T >= 2, d_z), got {tuple(z.shape)}"
+            )
+        z_t = z[:, :-1]
+        z_t1 = z[:, 1:]
+        return self.forward_pair(z_t, z_t1)
+
+
+class ActionProbe(nn.Module):
+    """Standalone non-linear evaluation probe mapping detached latent actions a_t -> u_t."""
+
+    def __init__(
+        self,
+        latent_action_dim: int,
+        env_action_dim: int,
+        hidden_dim: int = 256,
+        discrete: bool = False,
+    ):
+        super().__init__()
+        self.latent_action_dim = latent_action_dim
+        self.env_action_dim = env_action_dim
+        self.discrete = discrete
+        self.net = nn.Sequential(
+            nn.Linear(latent_action_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, env_action_dim),
+        )
+
+    def forward(self, a_t: torch.Tensor) -> torch.Tensor:
+        # Strict detachment: probe gradients must never flow into the world model.
+        return self.net(a_t.detach())
+
+    def compute_loss_and_metrics(
+        self, a_t: torch.Tensor, u_t: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Compute probe loss (MSE or Cross-Entropy) and R^2 (for continuous actions)."""
+        a_flat = a_t.detach().reshape(-1, a_t.size(-1)).float()
+        pred = self.net(a_flat)
+
+        if self.discrete:
+            target = u_t.reshape(-1).long()
+            loss = F.cross_entropy(pred, target)
+            acc = (pred.detach().argmax(dim=-1) == target).float().mean()
+            return {"loss": loss, "r2": acc, "pred": pred}
+
+        target = u_t.reshape(-1, u_t.size(-1)).float()
+        loss = F.mse_loss(pred, target)
+
+        with torch.no_grad():
+            ss_res = ((target - pred) ** 2).sum()
+            target_mean = target.mean(dim=0, keepdim=True)
+            ss_tot = ((target - target_mean) ** 2).sum()
+            r2 = 1.0 - ss_res / (ss_tot + 1e-8)
+
+        return {"loss": loss, "r2": r2, "pred": pred}
+
+
 class ARPredictor(nn.Module):
     """Autoregressive predictor for next-step embedding prediction."""
 
@@ -254,6 +366,7 @@ class ARPredictor(nn.Module):
         input_dim,
         hidden_dim,
         output_dim=None,
+        action_dim=None,
         dim_head=64,
         dropout=0.0,
         emb_dropout=0.0,
@@ -271,6 +384,7 @@ class ARPredictor(nn.Module):
             mlp_dim,
             dropout,
             block_class=ConditionalBlock,
+            cond_dim=action_dim if action_dim is not None else input_dim,
         )
 
     def forward(self, x, c):

@@ -8,34 +8,26 @@ encoder:
   pretrained: false
   use_mask_token: false
 
-belief_encoder:
-  _target_: module.BeliefEncoder
-  num_frames: ${data.dataset.num_steps}
+predictor:
+  _target_: module.ARPredictor
+  num_frames: ${history_size}
   input_dim: ${embed_dim}
   hidden_dim: ${embed_dim}
   output_dim: ${embed_dim}
-  depth: 4
-  heads: 8
-  mlp_dim: 768
+  action_dim: ${latent_action_dim}
+  depth: 6
+  heads: 16
+  mlp_dim: 2048
   dim_head: 64
   dropout: 0.1
   emb_dropout: 0.0
-  use_pos_emb: true
 
-predictor:
-  _target_: module.BeliefPredictor
-  input_dim: ${embed_dim}
-  hidden_dim: ${embed_dim}
-  output_dim: ${embed_dim}
-  cond_dim: ${embed_dim}
-  depth: 6
-  mlp_dim: 2048
-  dropout: 0.1
-
-action_encoder:
-  _target_: module.Embedder
-  input_dim: ???
-  emb_dim: ${embed_dim}
+latent_action_encoder:
+  _target_: module.LatentActionEncoder
+  embed_dim: ${embed_dim}
+  latent_action_dim: ${latent_action_dim}
+  hidden_dim: 256
+  num_layers: 2
 
 projector:
   _target_: module.MLP
@@ -54,9 +46,3 @@ pred_proj:
   norm_fn:
     _target_: torch.nn.BatchNorm1d
     _partial_: true
-
-emb_predictor:
-  _target_: module.MLP
-  input_dim: ${embed_dim}
-  output_dim: ${embed_dim}
-  hidden_dim: 768
