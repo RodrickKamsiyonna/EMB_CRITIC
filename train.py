@@ -550,6 +550,28 @@ def run(cfg):
     try:
         trainer.fit(pl_module, datamodule=data_module, ckpt_path=resume_ckpt)
     finally:
+        if trainer.is_global_zero:
+            import json
+
+            summary_out = {
+                "epoch": int(trainer.current_epoch),
+                "trainer/global_step": int(trainer.global_step),
+            }
+            for k, v in trainer.callback_metrics.items():
+                if torch.is_tensor(v):
+                    summary_out[k] = float(v.detach().cpu().item())
+                elif isinstance(v, (int, float)):
+                    summary_out[k] = float(v)
+            if logger is not None:
+                try:
+                    for k, v in dict(logger.experiment.summary).items():
+                        if isinstance(v, (int, float)):
+                            summary_out[k] = float(v)
+                except Exception:
+                    pass
+            (run_dir / "metrics_summary.json").write_text(
+                json.dumps(summary_out, indent=2), encoding="utf-8"
+            )
         if logger is not None:
             logger.experiment.finish()
     return
