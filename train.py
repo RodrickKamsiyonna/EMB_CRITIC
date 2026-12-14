@@ -1,26 +1,144 @@
 import logging
 import os
+import uuid
 from functools import partial
 from pathlib import Path
+from typing import Optional
 
 import hydra
 import lightning as pl
 import stable_pretraining as spt
 import stable_worldmodel as swm
 import torch
+from lightning.pytorch.callbacks import Callback, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
 from omegaconf import OmegaConf, open_dict
 
 from hsic import HSICSynergyLoss, compute_lambda_hsic
 from module import ActionProbe, SIGReg
+from resumable_sampler import ResumableDistributedSampler
 from utils import (
-    SaveCkptCallback,
     SyntheticWorldModelDataset,
     get_column_normalizer,
     get_img_preprocessor,
 )
 
 log = logging.getLogger(__name__)
+
+
+class ResumableDatasetCallback(Callback):
+    """Persists exact mid-epoch batch progress in checkpoints and restores the sampler.
+
+    MUST be placed BEFORE ModelCheckpoint in `trainer.callbacks` so `batches_seen_in_epoch`
+    is updated for the just-completed batch before `last.ckpt` is written.
+    """
+
+    def __init__(self, train_sampler: ResumableDistributedSampler):
+        super().__init__()
+        self.train_sampler = train_sampler
+        self.batches_seen_in_epoch: int = 0
+        self.last_epoch: int = 0
+        self.resumed_epoch: Optional[int] = None
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        cur_epoch = int(trainer.current_epoch)
+        self.train_sampler.set_epoch(cur_epoch)
+        full_batches = self.train_sampler.num_batches_per_rank()
+
+        if (
+            self.resumed_epoch is not None
+            and cur_epoch == self.resumed_epoch
+            and 0 < self.batches_seen_in_epoch <= full_batches
+        ):
+            self.train_sampler.set_resume(cur_epoch, self.batches_seen_in_epoch)
+            if trainer.is_global_zero:
+                print(
+                    f"[LeWM] Resuming dataset mid-epoch: epoch={cur_epoch}, "
+                    f"skipping {self.batches_seen_in_epoch}/{full_batches} completed batches/rank."
+                )
+            self.resumed_epoch = None
+        else:
+            self.batches_seen_in_epoch = 0
+            self.train_sampler.set_resume(None, 0)
+            self.resumed_epoch = None
+        self.last_epoch = cur_epoch
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        self.batches_seen_in_epoch += 1
+        self.last_epoch = int(trainer.current_epoch)
+
+    def state_dict(self):
+        return {
+            "epoch": int(self.last_epoch),
+            "batches_seen_in_epoch": int(self.batches_seen_in_epoch),
+        }
+
+    def load_state_dict(self, state_dict):
+        self.last_epoch = int(state_dict.get("epoch", 0))
+        self.batches_seen_in_epoch = int(state_dict.get("batches_seen_in_epoch", 0))
+        self.resumed_epoch = self.last_epoch
+
+
+class LatestStepCheckpointCallback(Callback):
+    """Saves the latest inference weights (`weights_latest.pt`) every N train steps
+    (never per epoch), and ensures final `last.ckpt` + `weights_latest.pt` are saved
+    when training finishes.
+    """
+
+    def __init__(
+        self,
+        run_name: str,
+        run_dir: Path,
+        cfg,
+        save_every_n_steps: int = 500,
+    ):
+        super().__init__()
+        self.run_name = run_name
+        self.run_dir = Path(run_dir)
+        self.cfg = cfg
+        self.save_every_n_steps = max(1, int(save_every_n_steps))
+        self._last_saved_step: int = -1
+
+    def _save_latest_weights(self, trainer, pl_module):
+        step = int(trainer.global_step)
+        if step <= 0 or step == self._last_saved_step:
+            return
+        if trainer.is_global_zero:
+            from stable_worldmodel.wm.utils import save_pretrained
+
+            save_pretrained(
+                pl_module.model,
+                run_name=self.run_name,
+                config=self.cfg,
+                filename="weights_latest.pt",
+            )
+        self._last_saved_step = step
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        step = int(trainer.global_step)
+        if step > 0 and step % self.save_every_n_steps == 0:
+            self._save_latest_weights(trainer, pl_module)
+
+    def on_fit_end(self, trainer, pl_module):
+        step = int(trainer.global_step)
+        if step > 0 and step != self._last_saved_step:
+            trainer.save_checkpoint(str(self.run_dir / "last.ckpt"))
+            self._save_latest_weights(trainer, pl_module)
+
+
+def _get_or_create_wandb_id(run_dir: Path, auto_resume: bool) -> str:
+    """Persist WandB run ID in run_dir so resumed sessions append to the same run."""
+    id_file = run_dir / "wandb_run_id.txt"
+    if auto_resume and id_file.exists():
+        saved = id_file.read_text(encoding="utf-8").strip()
+        if saved:
+            return saved
+    new_id = uuid.uuid4().hex[:12]
+    rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", 0)))
+    if rank == 0:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        id_file.write_text(new_id, encoding="utf-8")
+    return new_id
 
 
 def _module_grad_norm(module: torch.nn.Module | None) -> torch.Tensor:
@@ -37,29 +155,6 @@ def _module_grad_norm(module: torch.nn.Module | None) -> torch.Tensor:
             device = torch.device("cpu")
         return torch.tensor(0.0, device=device)
     return torch.norm(torch.stack([g.norm(2) for g in grads]), 2)
-
-
-class OfflineSafeManager(spt.Manager):
-    """spt.Manager subclass guarding against stable-pretraining's offline WandB bug
-    when starting a fresh offline run with no previous wandb directory."""
-
-    def init_and_sync_wandb(self):
-        wandb_logger = next(
-            (
-                lg
-                for lg in getattr(self._trainer, "loggers", [])
-                if isinstance(lg, WandbLogger)
-            ),
-            None,
-        )
-        if wandb_logger is not None:
-            exp = wandb_logger.experiment
-            if (
-                getattr(exp, "offline", False)
-                and self._wandb_previous_dir(wandb_logger) is None
-            ):
-                return
-        return super().init_and_sync_wandb()
 
 
 class LatentActionLeWMModule(spt.Module):
@@ -238,7 +333,7 @@ def _build_datasets(cfg):
             lengths=[cfg.train_split, 1 - cfg.train_split],
             generator=rnd_gen,
         )
-        return train_set, val_set, env_action_dim, rnd_gen
+        return train_set, val_set, env_action_dim
     except Exception as exc:
         if not cfg.get("synthetic_fallback", False):
             raise
@@ -268,18 +363,23 @@ def _build_datasets(cfg):
         train_set, val_set = torch.utils.data.random_split(
             dataset, lengths=[n_train, n_val], generator=rnd_gen
         )
-        return train_set, val_set, int(env_action_dim), rnd_gen
+        return train_set, val_set, int(env_action_dim)
 
 
-def _build_wandb_logger(cfg):
-    """Instantiate WandbLogger supporting explicit offline/online mode or WANDB_API_KEY detection."""
+def _build_wandb_logger(cfg, run_dir: Path, auto_resume: bool):
+    """Instantiate WandbLogger supporting auto-resume IDs and offline/online mode."""
     if not cfg.wandb.enabled:
         return None
 
-    wandb_cfg = OmegaConf.to_container(cfg.wandb.config, resolve=True)
+    wandb_cfg = dict(OmegaConf.to_container(cfg.wandb.config, resolve=True) or {})
+    wandb_cfg.pop("id", None)
+    wandb_cfg.pop("resume", None)
     mode = wandb_cfg.pop("mode", None)
     if mode is None:
         mode = "online" if os.environ.get("WANDB_API_KEY") else "offline"
+
+    if wandb_cfg.get("entity") in (None, "", "null", "lewm"):
+        wandb_cfg["entity"] = None
 
     if mode == "offline":
         wandb_cfg["offline"] = True
@@ -291,10 +391,8 @@ def _build_wandb_logger(cfg):
     else:
         wandb_cfg["offline"] = False
 
-    if not wandb_cfg.get("id"):
-        wandb_cfg.pop("id", None)
-
-    logger = WandbLogger(**wandb_cfg)
+    wandb_id = _get_or_create_wandb_id(run_dir, auto_resume=auto_resume)
+    logger = WandbLogger(id=wandb_id, resume="allow", **wandb_cfg)
     logger.log_hyperparams(OmegaConf.to_container(cfg, resolve=True))
     return logger
 
@@ -305,7 +403,7 @@ def run(cfg):
     ##       dataset       ##
     #########################
 
-    train_set, val_set, env_action_dim, rnd_gen = _build_datasets(cfg)
+    train_set, val_set, env_action_dim = _build_datasets(cfg)
 
     with open_dict(cfg):
         cfg.probe.env_action_dim = env_action_dim
@@ -315,11 +413,34 @@ def run(cfg):
         loader_cfg["persistent_workers"] = False
         loader_cfg.pop("prefetch_factor", None)
 
+    train_sampler = ResumableDistributedSampler(
+        dataset_len=len(train_set),
+        batch_size=cfg.loader.batch_size,
+        seed=cfg.seed,
+        shuffle=True,
+        drop_last=True,
+    )
+    val_sampler = ResumableDistributedSampler(
+        dataset_len=len(val_set),
+        batch_size=cfg.loader.batch_size,
+        seed=cfg.seed,
+        shuffle=False,
+        drop_last=False,
+    )
+
     train = torch.utils.data.DataLoader(
-        train_set, **loader_cfg, shuffle=True, drop_last=True, generator=rnd_gen
+        train_set,
+        sampler=train_sampler,
+        shuffle=False,
+        drop_last=True,
+        **loader_cfg,
     )
     val = torch.utils.data.DataLoader(
-        val_set, **loader_cfg, shuffle=False, drop_last=False
+        val_set,
+        sampler=val_sampler,
+        shuffle=False,
+        drop_last=False,
+        **loader_cfg,
     )
 
     ##############################
@@ -340,18 +461,24 @@ def run(cfg):
         eps=float(cfg.hsic.eps),
     )
 
+    trainer_kwargs = OmegaConf.to_container(cfg.trainer, resolve=True)
+    grad_clip_val = trainer_kwargs.pop("gradient_clip_val", None)
+    trainer_kwargs["use_distributed_sampler"] = False
+
     optimizers = {
         "model_opt": {
             "modules": "model",
             "optimizer": dict(cfg.optimizer),
             "scheduler": {"type": "LinearWarmupCosineAnnealingLR"},
             "interval": "epoch",
+            "gradient_clip_val": grad_clip_val,
         },
         "probe_opt": {
             "modules": "action_probe",
             "optimizer": dict(cfg.probe.optimizer),
             "scheduler": {"type": "ConstantLR", "factor": 1.0},
             "interval": "epoch",
+            "gradient_clip_val": grad_clip_val,
         },
     }
 
@@ -366,42 +493,65 @@ def run(cfg):
     )
 
     ##########################
-    ##       training       ##
+    ##  checkpoint & resume ##
     ##########################
 
-    run_id = cfg.get("subdir") or ""
+    run_id = cfg.get("subdir") or cfg.output_model_name
     run_dir = Path(swm.data.utils.get_cache_dir(sub_folder="checkpoints"), run_id)
-
-    logger = _build_wandb_logger(cfg)
-
     run_dir.mkdir(parents=True, exist_ok=True)
-    with open(run_dir / "config.yaml", "w") as f:
+
+    training_cfg = cfg.get("training", None) or {}
+    auto_resume = bool(training_cfg.get("auto_resume", True))
+    save_every_n_steps = int(training_cfg.get("save_every_n_steps", 500))
+
+    last_ckpt = run_dir / "last.ckpt"
+    resume_ckpt = str(last_ckpt) if (auto_resume and last_ckpt.exists()) else None
+    if resume_ckpt:
+        print(f"[LeWM] Auto-resuming training from {resume_ckpt}")
+    else:
+        print(f"[LeWM] Starting fresh training run in {run_dir}")
+
+    logger = _build_wandb_logger(cfg, run_dir=run_dir, auto_resume=auto_resume)
+
+    with open(run_dir / "config.yaml", "w", encoding="utf-8") as f:
         OmegaConf.save(cfg, f)
 
-    object_dump_callback = SaveCkptCallback(
+    # IMPORTANT: ResumableDatasetCallback MUST come BEFORE ModelCheckpoint so
+    # batches_seen_in_epoch includes the just-completed batch when last.ckpt is saved.
+    resumable_cb = ResumableDatasetCallback(train_sampler=train_sampler)
+    step_ckpt_cb = ModelCheckpoint(
+        dirpath=str(run_dir),
+        every_n_train_steps=save_every_n_steps,
+        save_top_k=0,
+        save_last=True,
+        save_on_train_epoch_end=False,
+        enable_version_counter=False,
+    )
+    latest_weights_cb = LatestStepCheckpointCallback(
         run_name=cfg.output_model_name,
+        run_dir=run_dir,
         cfg=cfg.model,
-        epoch_interval=1,
+        save_every_n_steps=save_every_n_steps,
     )
 
-    trainer_cfg = OmegaConf.to_container(cfg.trainer, resolve=True)
+    pl.seed_everything(cfg.seed, workers=True)
+
     trainer = pl.Trainer(
-        **trainer_cfg,
-        callbacks=[object_dump_callback],
-        num_sanity_val_steps=1,
+        **trainer_kwargs,
+        default_root_dir=str(run_dir),
+        callbacks=[resumable_cb, step_ckpt_cb, latest_weights_cb],
+        num_sanity_val_steps=0 if resume_ckpt else 1,
         logger=logger,
         enable_checkpointing=True,
     )
+    trainer.gradient_clip_val_ = grad_clip_val
+    trainer.gradient_clip_algorithm_ = "norm"
 
-    ckpt_path = run_dir / f"{cfg.output_model_name}_weights.ckpt"
-    manager = OfflineSafeManager(
-        trainer=trainer,
-        module=pl_module,
-        data=data_module,
-        ckpt_path=ckpt_path if ckpt_path.exists() else None,
-    )
-
-    manager()
+    try:
+        trainer.fit(pl_module, datamodule=data_module, ckpt_path=resume_ckpt)
+    finally:
+        if logger is not None:
+            logger.experiment.finish()
     return
 
 
